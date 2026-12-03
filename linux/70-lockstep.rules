@@ -1,0 +1,5 @@
+# Lockstep: let the logged-in desktop user talk HID++ to Logitech devices,
+# both USB receivers (Bolt, Unifying) and Bluetooth-connected devices.
+# Install to /etc/udev/rules.d/ (see README.md).
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0005:046D:*", TAG+="uaccess"

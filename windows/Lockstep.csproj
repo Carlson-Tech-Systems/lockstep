@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Builds Lockstep.exe for .NET Framework 4.8, which ships with Windows 10 and 11:
+       one small exe, nothing bundled, nothing unpacked at runtime.
+       Build on Linux or Windows with the .NET SDK:  dotnet build -c Release  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Lockstep</AssemblyName>
+    <RootNamespace>Lockstep</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Product>Lockstep</Product>
+    <AssemblyTitle>Lockstep: mouse follows keyboard Easy-Switch</AssemblyTitle>
+    <Company>Carlson Tech Systems, LLC</Company>
+    <Copyright>Copyright (c) 2026 Carlson Tech Systems, LLC</Copyright>
+    <Version>1.0.0</Version>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateAppConfig>false</GenerateAppConfig>
+    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\</OutputPath>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Build-time only: .NET Framework reference assemblies, so it also builds off Windows -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

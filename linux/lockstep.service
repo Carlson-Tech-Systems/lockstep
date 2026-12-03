@@ -1,0 +1,11 @@
+# systemd user service. Install: see README.md ("Linux").
+[Unit]
+Description=Lockstep: mouse follows keyboard Easy-Switch
+
+[Service]
+ExecStart=%h/.local/bin/lockstep run
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
