@@ -1,6 +1,6 @@
 # Lockstep
 
-Cross-platform utility (Linux Python daemon + Windows .NET executable) that switches a Logitech mouse over HID++ when the paired keyboard switches host channels via Easy-Switch. Optionally, double-clicking a mouse side button switches both. Also called "the keyboard and mouse switching app".
+Cross-platform utility (Linux Python daemon + Windows .NET executable) that switches a Logitech mouse over HID++ when the paired keyboard switches host channels via Easy-Switch. Optionally, Ctrl+click (or a double-click) on a mouse side button switches both. Also called "the keyboard and mouse switching app".
 
 Current features, decisions and open ideas:
 
@@ -10,7 +10,7 @@ Current features, decisions and open ideas:
 
 - Maintain protocol and behavior parity between `linux/lockstep.py` (Python 3.8+, zero external packages) and `windows/*.cs` (.NET Framework 4.8).
 - Key HID++ details: feature `0x0005` (device name and type), `0x1814` (Change Host), `0x1B04` (side buttons), `0x1D4B` (reconnected), and receiver `0x41` connection notifications.
-- Windows build (`Lockstep.exe`) must remain silent (no window/tray icon, no network access, writes no files unless `--debug`, single instance). It reads the optional `Lockstep.ini` beside it.
+- Windows build (`Lockstep.exe`) must remain silent (no window/tray icon, no network access, writes no files unless `--debug`, no keyboard hook, single instance). It reads the optional `Lockstep.ini` beside it.
 
 ## Safety & Verification
 

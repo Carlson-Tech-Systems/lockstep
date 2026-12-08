@@ -7,7 +7,8 @@ computer a moment later. Lockstep runs quietly on each computer: a small
 Python script on Linux and a small `.exe` on Windows.
 
 **New: [switch from the mouse](#switching-with-the-mouses-side-buttons).**
-Double-click a side button, and the keyboard and mouse move together.
+Hold Ctrl and click a side button, and the keyboard and mouse move together.
+Prefer a double-click? That's [an option](#choosing-the-trigger).
 
 Lockstep is not affiliated with, endorsed by, or supported by Logitech.
 "Logitech", "Logi Bolt", "Unifying" and "Easy-Switch" are Logitech's
@@ -41,25 +42,49 @@ keyboard and mouse.
 ## Switching with the mouse's side buttons
 
 The mouse's own channel button is on its underside. Start Lockstep with
-`--side-buttons` and **double-clicking** the **Back** or **Forward** button on
-the side switches instead, taking the keyboard and the mouse together. You
-don't need to touch the keyboard.
+`--side-buttons` and you can switch from the side instead, taking the keyboard
+and the mouse together: **hold Ctrl, click Back or Forward, then let go of
+Ctrl**. Without Ctrl the two buttons work as Back and Forward as usual.
 
 Turn it on for each computer: on [Linux](#linux) add the option to the
 service, and on [Windows](#windows) put it in `Lockstep.ini`.
 
-- A single click does nothing, so a stray thumb press can't switch.
+- A stray thumb press can't switch, because it takes Ctrl as well.
+- The switch happens when you let go of Ctrl, so no computer is left thinking
+  Ctrl is still held down.
 - Back goes to the previous channel and Forward to the next, wrapping around.
 - The default is channels 1 and 2, so with two computers either button flips
   between them. For three computers use `--side-buttons 1,2,3`.
 - Only list channels whose computer runs Lockstep. Anywhere else the side
   buttons can't bring you back.
-- The two buttons **stop working as Back and Forward** while this is on. It is
-  off unless you ask for it.
+- It is off unless you ask for it.
 
 With three computers, note that the keyboard's Easy-Switch keys still send the
 mouse to "the other one of channels 1 and 2" (or to `--to N`). Use the side
 buttons to switch both devices reliably.
+
+### Choosing the trigger
+
+`--trigger` picks what makes a side button switch. Each computer has its own
+setting.
+
+| Trigger | To switch | Back and Forward the rest of the time |
+|---|---|---|
+| `ctrl` (default) | Hold Ctrl, click a side button, let go of Ctrl | Work as usual |
+| `double` | Double-click a side button. No keyboard needed | **Stop working**: a single click does nothing |
+
+### How Ctrl is seen
+
+With the `ctrl` trigger, Lockstep has to know when Ctrl is held. With `double`
+it never looks.
+
+- **Linux** reads the Logitech keyboard's input and looks only at the Ctrl
+  keys. Nothing else in it is looked at, kept or logged. Ctrl on another
+  brand of keyboard doesn't count.
+- **Windows** asks the system whether Ctrl is down, and nothing else. It
+  installs no keyboard hook, and Ctrl on any keyboard counts. While a program
+  running as administrator has focus, Windows may hide Ctrl from Lockstep, and
+  the buttons then just act as Back and Forward.
 
 ## Tested setup
 
@@ -100,6 +125,11 @@ a keyboard left idle for over 10 minutes caused no false switch.
    sudo udevadm trigger --subsystem-match=hidraw
    ```
 
+   Know what this grants: every program you run can then talk to your Logitech
+   devices directly, and that includes reading what you type on a Logitech
+   keyboard. If that is not acceptable on your computer, don't install the
+   rule.
+
 2. Check that both devices show up. Switch both to this computer first.
 
    ```sh
@@ -124,7 +154,8 @@ a keyboard left idle for over 10 minutes caused no false switch.
    Its log: `journalctl --user -u lockstep -f`.
    To remove it: `systemctl --user disable --now lockstep`.
 
-   To use the side buttons, add `--side-buttons` to the `ExecStart` line in
+   To use the side buttons, add `--side-buttons` (and `--trigger double` if
+   you want that instead of Ctrl+click) to the `ExecStart` line in
    `~/.config/systemd/user/lockstep.service`, then run
    `systemctl --user daemon-reload` and `systemctl --user restart lockstep`.
 
@@ -136,7 +167,8 @@ a keyboard left idle for over 10 minutes caused no false switch.
 | `lockstep run` | Follow mode (the default) |
 | `lockstep run --dry-run -v` | Log what would happen without moving the mouse |
 | `lockstep run --to 3` | Always send the mouse to channel 3 |
-| `lockstep run --side-buttons` | Double-click Back/Forward to switch both devices between channels 1 and 2 |
+| `lockstep run --side-buttons` | Ctrl+click Back/Forward to switch both devices between channels 1 and 2 |
+| `lockstep run --side-buttons --trigger double` | The same, by double-click |
 | `lockstep run --keyboard "MX Keys" --mouse "MX Master"` | Pick devices by name when several are paired |
 | `lockstep switch-mouse 1` | Send the mouse to channel 1 right now, for testing |
 
@@ -179,6 +211,9 @@ To use the side buttons, put a text file named `Lockstep.ini` next to
 --side-buttons 1,2
 ```
 
+Add a second line, `--trigger double`, to switch by double-click instead of
+Ctrl+click.
+
 ### Options
 
 Give these on the command line, or in `Lockstep.ini` next to the `.exe` (lines
@@ -187,7 +222,8 @@ starting with `#` are comments). The command line wins over the file.
 | Option | What it does |
 |---|---|
 | `--to N` | Always send the mouse to channel N |
-| `--side-buttons [1,2]` | Double-click Back/Forward to switch both devices through these channels |
+| `--side-buttons [1,2]` | Back/Forward switch both devices through these channels |
+| `--trigger ctrl\|double` | Switch on Ctrl+click (default) or on a double-click |
 | `--dry-run` | Never switch a device (use with `--debug`) |
 | `--debug` | Write a log to `%LOCALAPPDATA%\lockstep.log` |
 
@@ -196,11 +232,14 @@ To troubleshoot, end `Lockstep.exe` in Task Manager (Details tab), then run
 
 ## Troubleshooting
 
-- **Back/Forward do nothing after Lockstep was ended**: on Windows, ending the
-  process can't hand the buttons back. Switch the mouse off and on.
-- **Side buttons still act as Back/Forward**: check that Lockstep was started
+- **Back/Forward do nothing after Lockstep was ended**: with
+  `--trigger double`, ending the process on Windows can't hand the buttons
+  back. Switch the mouse off and on.
+- **Ctrl+click only goes Back or Forward**: check that Lockstep was started
   with `--side-buttons`, and leave those two buttons at their default in Logi
-  Options+ if it is installed.
+  Options+ if it is installed. On Linux the Ctrl key must be on a Logitech
+  keyboard connected to that computer. On Windows, a program running as
+  administrator may hide Ctrl while it has focus.
 - **`no permission for /dev/hidrawN`**: the udev rule isn't installed, or
   you need to unplug and replug the receiver (or log out and back in).
 - **Devices "not here yet"**: they are connected to another computer or

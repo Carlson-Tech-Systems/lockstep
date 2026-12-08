@@ -6,9 +6,12 @@ When the keyboard leaves this computer (an Easy-Switch key was pressed), this
 copy tells the mouse to switch to the other channel too. There is no network:
 each computer only ever pushes the mouse away from itself.
 
-With --side-buttons, double-clicking the mouse's Back or Forward button
-switches too: it sends the keyboard and the mouse to the previous or next
-listed channel. A single click does nothing.
+With --side-buttons, the mouse's Back and Forward can switch too: they send the
+keyboard and the mouse to the previous or next listed channel. --trigger picks
+how. "ctrl" (the default): click while holding Ctrl, and it switches as you let
+go; without Ctrl the buttons are untouched, and to see Ctrl, Lockstep reads the
+keyboard's input and looks at nothing else in it. "double": double-click; the
+buttons then stop working as Back and Forward, and the keyboard is not read.
 
 Linux version: talks HID++ to /dev/hidraw* directly (Python standard library
 only) and needs the udev rule from this folder for access. The Windows
@@ -47,6 +50,8 @@ SIDE_BUTTONS = {0x0053: ("back", -1), 0x0056: ("forward", 1)}  # control id
 CONNECTION_NOTIFICATION = 0x41    # receiver: device link up/down
 LINK_DOWN = 0x40
 OWN_SWITCH_WINDOW = 3.0           # seconds: a keyboard we sent away didn't "leave"
+TRIGGERS = ("ctrl", "double")     # what makes a side button switch
+CTRL_KEYS = 0x11                  # both Ctrl keys in a keyboard's modifier byte
 DOUBLE_CLICK = 0.5                # seconds between the two presses of a side button
 PROBE_TIMEOUT = 1.5               # sleeping devices can take ~1 s to answer
 
@@ -100,9 +105,8 @@ class Node:
             pass
 
 
-def find_hidpp_nodes():
-    """(path, is_receiver, label) for each Logitech HID++ hidraw node."""
-    found = []
+def logitech_hidraw():
+    """(path, bus, product id, uevent, report descriptor) per Logitech node."""
     for sysdir in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         try:
             with open(os.path.join(sysdir, "device/uevent")) as f:
@@ -114,7 +118,14 @@ def find_hidpp_nodes():
         ids = re.search(r"HID_ID=([0-9A-F]+):([0-9A-F]+):([0-9A-F]+)", uevent)
         if not ids or int(ids.group(2), 16) != LOGITECH_VID:
             continue
-        bus, pid = int(ids.group(1), 16), int(ids.group(3), 16)
+        path = "/dev/" + os.path.basename(sysdir)
+        yield path, int(ids.group(1), 16), int(ids.group(3), 16), uevent, desc
+
+
+def find_hidpp_nodes():
+    """(path, is_receiver, label) for each Logitech HID++ hidraw node."""
+    found = []
+    for path, bus, pid, uevent, desc in logitech_hidraw():
         # HID++ lives on vendor usage page 0xFF00 with long report id 0x11
         if b"\x06\x00\xff" not in desc or b"\x85\x11" not in desc:
             continue
@@ -122,9 +133,63 @@ def find_hidpp_nodes():
         if not receiver and bus != 0x05:  # USB receivers and Bluetooth only
             continue
         name = re.search(r"HID_NAME=(.*)", uevent)
-        path = "/dev/" + os.path.basename(sysdir)
         found.append((path, receiver, name.group(1) if name else path))
     return found
+
+
+def keyboard_report_id(desc):
+    """For a descriptor with a keyboard whose report starts with the modifier
+    keys: that report's id (0 if it has none). Otherwise None."""
+    start = desc.find(b"\x05\x01\x09\x06\xa1\x01")  # generic desktop, keyboard
+    mods = desc.find(b"\x19\xe0\x29\xe7", start)      # left Ctrl .. right GUI
+    if start < 0 or mods < 0:
+        return None
+    i = desc.find(b"\x85", start, mods)
+    return desc[i + 1] if i >= 0 else 0
+
+
+class KeyNode:
+    """A Logitech keyboard's ordinary input, read only to see whether Ctrl is
+    down. Nothing else in a report is looked at, kept or logged."""
+
+    def __init__(self, path, report_id):
+        self.key, self.report_id = path, report_id
+        self.fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+
+    def read_ctrl(self):
+        """Whether Ctrl is down in the next waiting report, or None."""
+        try:
+            r = os.read(self.fd, 64)
+        except BlockingIOError:
+            return None
+        except OSError as e:
+            raise NodeGone(str(e)) from e
+        if self.report_id:
+            if len(r) < 2 or r[0] != self.report_id:
+                return None
+            return bool(r[1] & CTRL_KEYS)
+        return bool(r[0] & CTRL_KEYS) if r else None
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+def open_keyboard_nodes(existing=()):
+    """Open Logitech keyboard inputs not already in `existing`."""
+    have = {n.key for n in existing}
+    nodes = []
+    for path, _bus, _pid, _uevent, desc in logitech_hidraw():
+        report_id = keyboard_report_id(desc)
+        if path in have or report_id is None:
+            continue
+        try:
+            nodes.append(KeyNode(path, report_id))
+        except OSError:
+            pass
+    return nodes
 
 
 _warned = set()
@@ -219,11 +284,11 @@ class Device:
 
     def divert(self, cid, on):
         """Take over button `cid` (it reports to us instead of acting), or give
-        it back. Temporary: the device forgets it when it reconnects."""
-        rc = self.feature(F_REPROG_CONTROLS)
-        if not rc:
-            raise HidppError(f"{self.name} cannot reprogram buttons")
-        self.request(rc, 3, [cid >> 8, cid & 0xFF, 0x03 if on else 0x02, 0, 0])
+        it back. Temporary. No waiting for the reply: this runs on every Ctrl."""
+        rc = self.features.get(F_REPROG_CONTROLS)
+        if rc:
+            self.node.write(bytes([LONG, self.idx, rc, (3 << 4) | SW_ID, cid >> 8,
+                                   cid & 0xFF, 0x03 if on else 0x02]).ljust(20, b"\0"))
 
     def __str__(self):
         kind = KINDS.get(self.kind, f"type{self.kind}")
@@ -279,11 +344,15 @@ class Follower:
     RETRY_EVERY = 30    # seconds: re-probe while keyboard or mouse is unknown
 
     def __init__(self, to=None, keyboard=None, mouse=None, dry_run=False, verbose=0,
-                 side_buttons=None):
+                 side_buttons=None, trigger="ctrl"):
         self.to, self.dry_run, self.verbose = to, dry_run, verbose
         self.side_buttons = side_buttons  # channels Back/Forward cycle through
-        self.held = set()                 # diverted buttons currently down
+        self.trigger = trigger            # one of TRIGGERS
         self.first_press = None           # (button, time) awaiting a second press
+        self.held = set()                 # diverted buttons currently down
+        self.ctrl = False                 # is Ctrl held on the keyboard
+        self.clicked = None               # side button clicked while it was
+        self.key_nodes = []
         self.sent_keyboard_at = None
         self.keyboard_filter, self.mouse_filter = keyboard, mouse
         self.nodes, self.kbd, self.mouse = [], None, None
@@ -300,7 +369,18 @@ class Follower:
         elif d.kind in POINTER_KINDS and wanted(self.mouse_filter) and (replace or not self.mouse):
             self.mouse = d
             log("mouse here:   ", d)
-            self.divert_side_buttons(True)
+            self.setup_side_buttons()
+
+    def watches_ctrl(self):
+        return bool(self.side_buttons) and self.trigger == "ctrl"
+
+    def buttons_wanted(self):
+        """Whether Back and Forward should be ours right now."""
+        return self.trigger == "double" or self.ctrl
+
+    def add_key_nodes(self):
+        if self.watches_ctrl():
+            self.key_nodes.extend(open_keyboard_nodes(self.key_nodes))
 
     def add_nodes(self, nodes):
         for n in nodes:
@@ -317,44 +397,74 @@ class Follower:
         here = self.mouse.host + 1 if self.mouse and self.mouse.host is not None else 1
         return 2 if here == 1 else 1
 
+    def setup_side_buttons(self):
+        """On a mouse that just (re)connected: look up what we need, and take
+        Back and Forward if they should be ours, else give them back."""
+        if not (self.side_buttons and self.mouse):
+            return
+        try:
+            self.mouse.feature(F_WIRELESS_STATUS)  # remember both indexes
+            if not self.mouse.feature(F_REPROG_CONTROLS):
+                log(f"side buttons: {self.mouse.name} cannot reprogram buttons")
+        except (NodeGone, HidppError, TimeoutError) as e:
+            log("side buttons not set up:", e)
+        self.divert_side_buttons(self.buttons_wanted())
+
     def divert_side_buttons(self, on):
         """Take over Back and Forward on the mouse, or give them back."""
         self.held, self.first_press = set(), None
         if not (self.side_buttons and self.mouse):
             return
         try:
-            if on:
-                self.mouse.feature(F_WIRELESS_STATUS)  # remember its index
             for cid in SIDE_BUTTONS:
                 self.mouse.divert(cid, on)
-        except (NodeGone, HidppError, TimeoutError) as e:
-            log(f"side buttons {'not set up' if on else 'not released'}:", e)
+        except (NodeGone, HidppError) as e:
+            log(f"side buttons {'not taken' if on else 'not released'}:", e)
+
+    def ctrl_changed(self, down):
+        """Ctrl trigger: Back and Forward are ours only while Ctrl is held. A click
+        in that time switches when Ctrl is let go, so no computer is left with it
+        stuck down."""
+        if down == self.ctrl or self.trigger != "ctrl":
+            return
+        self.ctrl = down
+        self.divert_side_buttons(down)
+        clicked, self.clicked = self.clicked, None
+        if clicked and not down:
+            button, step = SIDE_BUTTONS[clicked]
+            self.cycle(f"ctrl+{button}", step)
 
     def button_event(self, r):
-        """A list of the diverted buttons now held down. Two presses of the same
-        side button in quick succession switch; one alone never does."""
+        """A list of the diverted buttons now held down; act on new presses."""
         held = {r[i] << 8 | r[i + 1] for i in range(4, 12, 2)} - {0}
         pressed, self.held = held - self.held, held
         for cid in pressed & set(SIDE_BUTTONS):
-            now, first = time.monotonic(), self.first_press
-            if first and first[0] == cid and now - first[1] <= DOUBLE_CLICK:
-                self.first_press = None
-                self.cycle(*SIDE_BUTTONS[cid])
-            else:
-                self.first_press = (cid, now)
-            return
+            if self.trigger == "double":
+                self.double_press(cid)
+            elif self.ctrl:
+                self.clicked = cid
 
-    def cycle(self, button, step):
+    def double_press(self, cid):
+        """Two presses of the same side button in quick succession switch; one
+        alone never does."""
+        now = time.monotonic()
+        first, self.first_press = self.first_press, (cid, now)
+        if first and first[0] == cid and now - first[1] <= DOUBLE_CLICK:
+            self.first_press = None
+            button, step = SIDE_BUTTONS[cid]
+            self.cycle(f"{button} double-click", step)
+
+    def cycle(self, how, step):
         """A side button: send the keyboard and the mouse to another channel."""
-        if self.mouse.host is None:
+        if not self.mouse or self.mouse.host is None:
             return
         target = cycle_channel(self.mouse.host + 1, step, self.side_buttons)
         if target is None:
             return
         if self.dry_run:
-            log(f"{button} double-click; dry run, would switch to channel {target}")
+            log(f"{how}; dry run, would switch to channel {target}")
             return
-        log(f"{button} double-click; switching to channel {target}")
+        log(f"{how}; switching to channel {target}")
         if self.kbd:  # keyboard first: if it is elsewhere, the mouse still goes
             try:
                 self.kbd.ping()
@@ -368,6 +478,8 @@ class Follower:
             log("switch failed:", e)
 
     def keyboard_left(self, why):
+        self.clicked = None
+        self.ctrl_changed(False)  # a keyboard that left isn't holding Ctrl here
         sent, self.sent_keyboard_at = self.sent_keyboard_at, None
         if sent is not None and time.monotonic() - sent < OWN_SWITCH_WINDOW:
             return  # a side button sent it; the mouse already has its orders
@@ -407,7 +519,7 @@ class Follower:
                 self.button_event(r)
                 return
             if r[2] == m.features.get(F_WIRELESS_STATUS):
-                self.divert_side_buttons(True)
+                self.divert_side_buttons(self.buttons_wanted())
                 return
         if not (node.receiver and len(r) >= 5 and r[0] == SHORT
                 and r[2] == CONNECTION_NOTIFICATION):
@@ -439,6 +551,20 @@ class Follower:
             if r:
                 busy = True
                 self.handle(node, r)
+        if busy:
+            return True  # the mouse's reports go before newer keyboard ones
+        for keys in list(self.key_nodes):
+            try:
+                down = keys.read_ctrl()
+            except NodeGone:
+                self.key_nodes.remove(keys)
+                keys.close()
+                self.clicked = None
+                self.ctrl_changed(False)
+                continue
+            if down is not None:
+                busy = True
+                self.ctrl_changed(down)
         return busy
 
     def housekeeping(self):
@@ -450,9 +576,16 @@ class Follower:
         if now - self.last_rescan > self.RESCAN_EVERY:
             self.last_rescan = now  # Bluetooth reconnects, replugged receivers
             self.add_nodes(open_nodes(self.nodes))
+            self.add_key_nodes()
 
     def run(self):
         self.add_nodes(open_nodes())
+        self.add_key_nodes()
+        if self.side_buttons:
+            how = "Ctrl+click" if self.trigger == "ctrl" else "double-click"
+            log(f"side buttons: {how}, channels", ",".join(map(str, self.side_buttons)))
+        if self.watches_ctrl() and not self.key_nodes:
+            log("side buttons: no keyboard input to watch for Ctrl")
         log("keyboard:", self.kbd or "not here yet")
         log("mouse:   ", self.mouse or "not here yet")
         try:
@@ -507,7 +640,7 @@ def cmd_run(args):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # let run() clean up
     Follower(to=args.to, keyboard=args.keyboard, mouse=args.mouse,
              dry_run=args.dry_run, verbose=args.verbose,
-             side_buttons=args.side_buttons).run()
+             side_buttons=args.side_buttons, trigger=args.trigger).run()
 
 
 def main(argv=None):
@@ -525,8 +658,12 @@ def main(argv=None):
     r.add_argument("--dry-run", action="store_true", help="log, but never switch a device")
     r.add_argument("--side-buttons", nargs="?", const="1,2", type=channel_list,
                    metavar="CHANNELS",
-                   help="double-click the mouse's Back/Forward button to switch keyboard "
-                        "and mouse through these channels (default 1,2)")
+                   help="the mouse's Back/Forward switch keyboard and mouse "
+                        "through these channels (default 1,2); see --trigger")
+    r.add_argument("--trigger", choices=TRIGGERS, default="ctrl",
+                   help="how a side button switches: Ctrl+click (ctrl, the default) "
+                        "or a double-click (double; the buttons then stop being "
+                        "Back/Forward)")
     r.add_argument("-v", "--verbose", action="count", default=0,
                    help="log connect/disconnect events (-vv: every report)")
     argv = list(sys.argv[1:] if argv is None else argv)

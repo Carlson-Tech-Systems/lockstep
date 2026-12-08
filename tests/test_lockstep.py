@@ -5,6 +5,7 @@ Run from the repository root:  python3 -m unittest discover tests
 import collections
 import os
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "linux"))
@@ -97,6 +98,21 @@ class FakeReceiver:
         self.inbox.append(bytes([SHORT, idx, 0x41, 0x04, flags, 0x78, 0xB3]))
 
 
+class FakeKeys:
+    """Stands in for lockstep.KeyNode: a queue of Ctrl states."""
+
+    key = "/dev/fakekeys"
+
+    def __init__(self):
+        self.inbox = collections.deque()
+
+    def read_ctrl(self):
+        return self.inbox.popleft() if self.inbox else None
+
+    def close(self):
+        pass
+
+
 class LockstepTest(unittest.TestCase):
     def setUp(self):
         self.logged = []
@@ -112,6 +128,8 @@ class LockstepTest(unittest.TestCase):
 
     def follower(self, **kw):
         f = lockstep.Follower(**kw)
+        self.keys = FakeKeys()
+        f.key_nodes = [self.keys]
         f.add_nodes([self.node])
         return f
 
@@ -193,102 +211,211 @@ class LockstepTest(unittest.TestCase):
         self.node.press(4)
         self.drain(f)
 
-    def double_click(self, f, cid):
+    def ctrl(self, f, down):
+        self.keys.inbox.append(down)
+        self.drain(f)
+
+    def ctrl_click(self, f, cid):
+        self.ctrl(f, True)
         self.click(f, cid)
-        self.click(f, cid)
-
-    def test_single_click_does_nothing(self):
-        f = self.follower(side_buttons=[1, 2])
-        self.click(f, BACK)
-        self.assertEqual((self.kbd.switched_to, self.mouse.switched_to), ([], []))
-
-    def test_slow_clicks_do_nothing(self):
-        f = self.follower(side_buttons=[1, 2])
-        self.click(f, BACK)
-        cid, when = f.first_press
-        f.first_press = (cid, when - lockstep.DOUBLE_CLICK - 0.1)
-        self.click(f, BACK)
-        self.assertEqual(self.mouse.switched_to, [])
-
-    def test_back_then_forward_is_not_a_double_click(self):
-        f = self.follower(side_buttons=[1, 2])
-        self.click(f, BACK)
-        self.click(f, FORWARD)
-        self.assertEqual(self.mouse.switched_to, [])
+        self.ctrl(f, False)
 
     def test_side_buttons_left_alone_by_default(self):
-        self.follower()
+        f = self.follower()
+        self.ctrl(f, True)
         self.assertEqual(self.mouse.diverted, set())
 
-    def test_side_button_switches_keyboard_and_mouse(self):
+    def test_buttons_are_ours_only_while_ctrl_is_held(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.assertEqual(self.mouse.diverted, set())
+        self.ctrl(f, True)
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+        self.ctrl(f, False)
+        self.assertEqual(self.mouse.diverted, set())
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_ctrl_click_switches_keyboard_and_mouse(self):
         for button in (BACK, FORWARD):  # two PCs: both go to the other one
             self.setUp()
-            f = self.follower(side_buttons=[1, 2])
-            self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
-            self.double_click(f, button)
+            self.ctrl_click(self.follower(side_buttons=[1, 2]), button)
             self.assertEqual(self.kbd.switched_to, [0])
             self.assertEqual(self.mouse.switched_to, [0])
+
+    def test_switch_waits_for_ctrl_to_be_let_go(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.ctrl(f, True)
+        self.click(f, BACK)
+        self.assertEqual((self.kbd.switched_to, self.mouse.switched_to), ([], []))
+        self.ctrl(f, False)
+        self.assertEqual(self.mouse.switched_to, [0])
+
+    def test_click_without_ctrl_switches_nothing(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.click(f, BACK)  # a late report after the buttons were given back
+        self.ctrl(f, True)
+        self.ctrl(f, False)
+        self.assertEqual(self.mouse.switched_to, [])
 
     def test_back_and_forward_cycle_three_channels(self):
         for here, button, target in [(2, BACK, 1), (2, FORWARD, 3),
                                      (1, BACK, 3), (3, FORWARD, 1)]:
             self.setUp()
             self.kbd.channel = self.mouse.channel = here
-            self.double_click(self.follower(side_buttons=[1, 2, 3]), button)
+            self.ctrl_click(self.follower(side_buttons=[1, 2, 3]), button)
             self.assertEqual(self.mouse.switched_to, [target - 1], (here, button))
 
     def test_own_switch_does_not_trigger_follow(self):
         f = self.follower(side_buttons=[1, 2, 3])
-        self.double_click(f, FORWARD)
+        self.ctrl_click(f, FORWARD)
         self.node.notify(3, online=False)  # the keyboard we just sent away
         self.drain(f)
         self.assertEqual(self.mouse.switched_to, [2])  # not also to channel 1
 
     def test_follow_still_works_after_returning(self):
         f = self.follower(side_buttons=[1, 2])
-        self.double_click(f, BACK)
+        self.ctrl_click(f, BACK)
         self.node.notify(3, online=False)
         self.drain(f)
-        self.mouse.diverted.clear()  # the device forgets when it reconnects
         self.node.notify(3, online=True)
         self.node.notify(4, online=True)
         self.drain(f)
-        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
         self.node.notify(3, online=False)
         self.drain(f)
         self.assertEqual(self.mouse.switched_to, [0, 0])
 
+    def test_keyboard_leaving_with_ctrl_held_cancels_the_click(self):
+        f = self.follower(side_buttons=[1, 2, 3])
+        self.ctrl(f, True)
+        self.click(f, FORWARD)
+        self.node.notify(3, online=False)  # Easy-Switch key pressed meanwhile
+        self.drain(f)
+        self.assertEqual(self.mouse.switched_to, [0])  # followed, not cycled
+        self.assertFalse(f.ctrl)
+
     def test_mouse_left_behind_can_still_be_sent_over(self):
         f = self.follower(side_buttons=[1, 2])
-        self.kbd.online = False  # keyboard is already on the other computer
-        self.double_click(f, BACK)
+        self.kbd.online = False
+        self.ctrl_click(f, BACK)
         self.assertEqual(self.kbd.switched_to, [])
         self.assertEqual(self.mouse.switched_to, [0])
 
-    def test_holding_a_button_is_one_press(self):
+    def test_reconnected_mouse_matches_ctrl(self):
         f = self.follower(side_buttons=[1, 2])
-        for _ in range(3):  # repeated reports while it stays down
-            self.node.press(4, BACK)
-        self.drain(f)
-        self.assertEqual(self.mouse.switched_to, [])
-
-    def test_dry_run_double_click_never_switches(self):
-        f = self.follower(side_buttons=[1, 2], dry_run=True)
-        self.double_click(f, BACK)
-        self.assertEqual(sum("would switch" in m for m in self.logged), 1)
-        self.assertEqual(self.mouse.switched_to, [])
-
-    def test_status_event_takes_buttons_over_again(self):
-        f = self.follower(side_buttons=[1, 2])
-        self.mouse.diverted.clear()
+        self.ctrl(f, True)
+        self.mouse.diverted.clear()  # the device forgets when it reconnects
         self.node.inbox.append(bytes([LONG, 4, STATUS_FEATURE, 0, 1, 1]).ljust(20, b"\0"))
         self.drain(f)
         self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
 
     def test_stopping_gives_the_buttons_back(self):
         f = self.follower(side_buttons=[1, 2])
+        self.ctrl(f, True)
         f.divert_side_buttons(False)
+        self.drain(f)
         self.assertEqual(self.mouse.diverted, set())
+
+    def test_dry_run_never_switches_on_ctrl_click(self):
+        f = self.follower(side_buttons=[1, 2], dry_run=True)
+        self.ctrl_click(f, BACK)
+        self.assertEqual(sum("would switch" in m for m in self.logged), 1)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def double(self, **kw):
+        return self.follower(side_buttons=[1, 2], trigger="double", **kw)
+
+    def double_click(self, f, cid):
+        self.click(f, cid)
+        self.click(f, cid)
+
+    def test_double_trigger_takes_the_buttons_for_good(self):
+        f = self.double()
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+        self.ctrl(f, True)
+        self.ctrl(f, False)
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+
+    def test_double_click_switches_keyboard_and_mouse(self):
+        for button in (BACK, FORWARD):
+            self.setUp()
+            self.double_click(self.double(), button)
+            self.assertEqual(self.kbd.switched_to, [0])
+            self.assertEqual(self.mouse.switched_to, [0])
+
+    def test_one_click_or_a_held_button_does_nothing(self):
+        f = self.double()
+        for _ in range(3):  # repeated reports while it stays down
+            self.node.press(4, BACK)
+        self.drain(f)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_slow_or_mixed_clicks_do_nothing(self):
+        f = self.double()
+        self.click(f, BACK)
+        cid, when = f.first_press
+        f.first_press = (cid, when - lockstep.DOUBLE_CLICK - 0.1)
+        self.click(f, BACK)
+        self.click(f, FORWARD)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_ctrl_click_is_not_a_double_click(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.ctrl(f, True)
+        self.click(f, BACK)
+        self.click(f, BACK)
+        self.assertEqual(self.mouse.switched_to, [])  # still waits for Ctrl
+
+    def test_double_trigger_retakes_buttons_after_reconnect(self):
+        f = self.double()
+        self.mouse.diverted.clear()
+        self.node.inbox.append(bytes([LONG, 4, STATUS_FEATURE, 0, 1, 1]).ljust(20, b"\0"))
+        self.drain(f)
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+
+    def test_mouse_gone_before_ctrl_is_let_go(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.ctrl(f, True)
+        self.click(f, BACK)
+        f.mouse = None  # a Bluetooth mouse disappeared
+        self.ctrl(f, False)
+        self.assertEqual(self.kbd.switched_to, [])
+
+    def test_trigger_option(self):
+        seen = []
+        orig = lockstep.cmd_run
+        lockstep.cmd_run = seen.append
+        try:
+            lockstep.main(["--side-buttons"])
+            lockstep.main(["--side-buttons", "--trigger", "double"])
+        finally:
+            lockstep.cmd_run = orig
+        self.assertEqual([a.trigger for a in seen], ["ctrl", "double"])
+
+    def test_double_trigger_never_opens_the_keyboard(self):
+        orig = lockstep.open_keyboard_nodes
+        lockstep.open_keyboard_nodes = lambda existing: self.fail("keyboard opened")
+        try:
+            lockstep.Follower(side_buttons=[1, 2], trigger="double").add_key_nodes()
+        finally:
+            lockstep.open_keyboard_nodes = orig
+
+    def test_finds_the_keyboard_report(self):
+        bolt = bytes.fromhex("05010906a1019508750115002501050719e029e78102")
+        with_id = bytes.fromhex("05010906a1018501050719e029e78102")
+        mouse = bytes.fromhex("05010902a10185020901a100")
+        self.assertEqual([lockstep.keyboard_report_id(d) for d in (bolt, with_id, mouse)],
+                         [0, 1, None])
+
+    def test_reads_only_ctrl_from_a_report(self):
+        cases = [(0, "01000000", True), (0, "10000600", True),  # left, right Ctrl
+                 (0, "02000600", False),                        # Shift
+                 (1, "01010000", True), (1, "02010000", None)]  # other report id
+        for report_id, report, expected in cases:
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(bytes.fromhex(report))
+                f.flush()
+                node = lockstep.KeyNode(f.name, report_id)
+                self.assertIs(node.read_ctrl(), expected, (report_id, report))
+                node.close()
 
     def test_side_buttons_option(self):
         seen = []

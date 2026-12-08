@@ -1,15 +1,17 @@
 // Lockstep for Windows: the mouse follows the keyboard's Easy-Switch channel.
 //
 // When the keyboard leaves this PC (an Easy-Switch key was pressed), send the
-// mouse to the other channel too. With --side-buttons, double-clicking the
-// mouse's Back or Forward button sends the keyboard and mouse to the previous or
-// next listed channel. Same logic as linux/lockstep.py.
+// mouse to the other channel too. With --side-buttons, the mouse's Back and
+// Forward send the keyboard and mouse to the previous or next listed channel:
+// on Ctrl+click (--trigger ctrl, the default) or on a double-click (--trigger
+// double). Same logic as linux/lockstep.py.
 //
 // Silent by design: no window, no network, no files written, and no unhandled
 // exceptions (those would land in the Windows Event Log). Start it with
 // --debug to write %LOCALAPPDATA%\lockstep.log.
 //
-// Arguments: [--to N] [--side-buttons [1,2]] [--dry-run] [--debug]
+// Arguments: [--to N] [--side-buttons [1,2]] [--trigger ctrl|double]
+//            [--dry-run] [--debug]
 // They can also be put in Lockstep.ini next to the exe.
 using System;
 using System.Collections.Generic;
@@ -32,6 +34,9 @@ namespace Lockstep
         static int? argTo;
         static bool dryRun;
         static int[] sideButtons;                              // channels Back/Forward cycle through
+        static bool doubleClick;                               // --trigger double, else Ctrl+click
+        static bool ctrl;                                      // Ctrl trigger: is Ctrl held
+        static int clicked;                                    // side button clicked while it was
         static HashSet<int> held = new HashSet<int>();         // diverted buttons currently down
         static Stopwatch sentKeyboard;
         static int firstCid;                                   // side button awaiting a second press
@@ -86,6 +91,11 @@ namespace Lockstep
                 {
                     bool given = i + 1 < args.Length && !args[i + 1].StartsWith("--");
                     sideButtons = ParseChannels(given ? args[++i] : "1,2");
+                }
+                else if (args[i] == "--trigger" && i + 1 < args.Length)
+                {
+                    string how = args[++i].ToLowerInvariant();  // anything else: keep what we had
+                    if (how == "ctrl" || how == "double") doubleClick = how == "double";
                 }
                 else if (args[i] == "--to" && i + 1 < args.Length)
                 {
@@ -196,7 +206,7 @@ namespace Lockstep
         static void Adopt(Device d, bool replace)
         {
             if (d.Kind == Hidpp.KEYBOARD && (replace || kbd == null)) { kbd = d; Log("keyboard here: " + d); }
-            else if (Hidpp.IsPointer(d.Kind) && (replace || mouse == null)) { mouse = d; Log("mouse here:    " + d); DivertSideButtons(); }
+            else if (Hidpp.IsPointer(d.Kind) && (replace || mouse == null)) { mouse = d; Log("mouse here:    " + d); SetupSideButtons(); }
         }
 
         static void AddNodes(List<Node> fresh)
@@ -214,22 +224,51 @@ namespace Lockstep
             return here == 1 ? 2 : 1;
         }
 
-        /// Take over Back and Forward on the mouse.
-        static void DivertSideButtons()
+        /// Whether Back and Forward should be ours right now.
+        static bool ButtonsWanted() { return doubleClick || ctrl; }
+
+        /// On a mouse that just (re)connected: look up what we need, and take
+        /// Back and Forward if they should be ours, else give them back.
+        static void SetupSideButtons()
+        {
+            if (sideButtons == null || mouse == null) return;
+            try
+            {
+                mouse.Feature(Hidpp.F_WIRELESS_STATUS);  // remember both indexes
+                if (mouse.Feature(Hidpp.F_REPROG_CONTROLS) == 0) Log("side buttons: " + mouse.Name + " cannot reprogram buttons");
+            }
+            catch (Exception e) { Log("side buttons not set up: " + e.Message); }
+            DivertSideButtons(ButtonsWanted());
+        }
+
+        /// Take over Back and Forward on the mouse, or give them back.
+        static void DivertSideButtons(bool on)
         {
             held.Clear();
             firstCid = 0;
             if (sideButtons == null || mouse == null) return;
             try
             {
-                mouse.Feature(Hidpp.F_WIRELESS_STATUS);  // remember its index
-                mouse.Divert(Hidpp.BACK_BUTTON, true);
-                mouse.Divert(Hidpp.FORWARD_BUTTON, true);
+                mouse.Divert(Hidpp.BACK_BUTTON, on);
+                mouse.Divert(Hidpp.FORWARD_BUTTON, on);
             }
-            catch (Exception e) { Log("side buttons not set up: " + e.Message); }
+            catch (Exception e) { Log("side buttons not " + (on ? "taken: " : "released: ") + e.Message); }
         }
 
-        /// A list of the diverted buttons now held down; notice new presses.
+        /// Ctrl trigger: Back and Forward are ours only while Ctrl is held. A click
+        /// in that time switches when Ctrl is let go, so no computer is left with
+        /// it stuck down.
+        static void CtrlChanged(bool down)
+        {
+            if (down == ctrl || doubleClick) return;
+            ctrl = down;
+            DivertSideButtons(down);
+            int cid = clicked;
+            clicked = 0;
+            if (cid != 0 && !down) Cycle(cid);
+        }
+
+        /// A list of the diverted buttons now held down; act on new presses.
         static void OnButtons(byte[] r)
         {
             var now = new HashSet<int>();
@@ -240,18 +279,23 @@ namespace Lockstep
             }
             var before = held;
             held = now;
-            if (now.Contains(Hidpp.BACK_BUTTON) && !before.Contains(Hidpp.BACK_BUTTON)) OnPress(Hidpp.BACK_BUTTON, "back", -1);
-            else if (now.Contains(Hidpp.FORWARD_BUTTON) && !before.Contains(Hidpp.FORWARD_BUTTON)) OnPress(Hidpp.FORWARD_BUTTON, "forward", 1);
+            if (now.Contains(Hidpp.BACK_BUTTON) && !before.Contains(Hidpp.BACK_BUTTON)) OnPress(Hidpp.BACK_BUTTON);
+            else if (now.Contains(Hidpp.FORWARD_BUTTON) && !before.Contains(Hidpp.FORWARD_BUTTON)) OnPress(Hidpp.FORWARD_BUTTON);
         }
 
-        /// Two presses of the same side button in quick succession switch; one
-        /// alone never does.
-        static void OnPress(int cid, string button, int step)
+        /// Ctrl trigger: note the click. Double-click trigger: two presses of the
+        /// same side button in quick succession switch; one alone never does.
+        static void OnPress(int cid)
         {
+            if (!doubleClick)
+            {
+                if (ctrl) clicked = cid;
+                return;
+            }
             if (firstCid == cid && firstPress.ElapsedMilliseconds <= DOUBLE_CLICK_MS)
             {
                 firstCid = 0;
-                Cycle(button, step);
+                Cycle(cid);
             }
             else
             {
@@ -271,13 +315,16 @@ namespace Lockstep
         }
 
         /// A side button: send the keyboard and the mouse to another channel.
-        static void Cycle(string button, int step)
+        static void Cycle(int cid)
         {
-            if (mouse.Host < 0) return;
+            if (mouse == null || mouse.Host < 0) return;
+            int step = cid == Hidpp.BACK_BUTTON ? -1 : 1;
+            string button = cid == Hidpp.BACK_BUTTON ? "back" : "forward";
+            string how = doubleClick ? button + " double-click" : "ctrl+" + button;
             int target = CycleChannel(mouse.Host + 1, step, sideButtons);
             if (target == 0) return;
-            if (dryRun) { Log(button + " double-click; dry run, would switch to channel " + target); return; }
-            Log(button + " double-click; switching to channel " + target);
+            if (dryRun) { Log(how + "; dry run, would switch to channel " + target); return; }
+            Log(how + "; switching to channel " + target);
             if (kbd != null)  // keyboard first: if it is elsewhere, the mouse still goes
             {
                 try
@@ -294,6 +341,8 @@ namespace Lockstep
 
         static void KeyboardLeft(string why)
         {
+            clicked = 0;
+            CtrlChanged(false);  // a keyboard that left isn't holding Ctrl here
             var sent = sentKeyboard;
             sentKeyboard = null;
             if (sent != null && sent.ElapsedMilliseconds < OWN_SWITCH_WINDOW_MS) return;  // a side button sent it
@@ -342,7 +391,7 @@ namespace Lockstep
                 r[0] == Hidpp.LONG && r[1] == mouse.Idx && r[3] == 0)  // an event from the mouse
             {
                 if (r[2] != 0 && r[2] == mouse.KnownFeature(Hidpp.F_REPROG_CONTROLS)) { OnButtons(r); return; }
-                if (r[2] != 0 && r[2] == mouse.KnownFeature(Hidpp.F_WIRELESS_STATUS)) { DivertSideButtons(); return; }
+                if (r[2] != 0 && r[2] == mouse.KnownFeature(Hidpp.F_WIRELESS_STATUS)) { DivertSideButtons(ButtonsWanted()); return; }
             }
             if (!node.Receiver || r.Length < 5 || r[0] != Hidpp.SHORT || r[2] != Hidpp.CONNECTION_NOTIFICATION) return;
             byte idx = r[1];
@@ -364,6 +413,7 @@ namespace Lockstep
             AddNodes(OpenNodes());
             Log("keyboard: " + (kbd != null ? kbd.ToString() : "not here yet"));
             Log("mouse:    " + (mouse != null ? mouse.ToString() : "not here yet"));
+            if (sideButtons != null) Log("side buttons: " + (doubleClick ? "double-click" : "Ctrl+click") + ", channels " + string.Join(",", sideButtons));
             var sinceRescan = Stopwatch.StartNew();
             var sinceRetry = Stopwatch.StartNew();
 
@@ -381,6 +431,8 @@ namespace Lockstep
                         busy = true;
                         Handle(node, r);
                     }
+                    // after the mouse's reports, so a click made before Ctrl was let go counts
+                    if (!busy && sideButtons != null && !doubleClick) CtrlChanged(Native.CtrlDown());
                     if ((kbd == null || mouse == null) && sinceRetry.ElapsedMilliseconds > RETRY_EVERY_MS)
                     {
                         sinceRetry.Restart();  // catch devices that were asleep at startup

@@ -38,13 +38,20 @@ namespace Lockstep
 
         public Device(Node node, byte idx) { Node = node; Idx = idx; }
 
-        /// Send a HID++ 2.0 request and return the reply payload.
-        public byte[] Request(byte feat, int fn, byte[] p = null, int timeoutMs = 1000)
+        /// Send a HID++ 2.0 message without waiting for any reply.
+        byte[] Send(byte feat, int fn, byte[] p = null)
         {
             var msg = new byte[20];
             msg[0] = Hidpp.LONG; msg[1] = Idx; msg[2] = feat; msg[3] = (byte)((fn << 4) | Hidpp.SW_ID);
             if (p != null) Array.Copy(p, 0, msg, 4, p.Length);
             Node.Write(msg);
+            return msg;
+        }
+
+        /// Send a HID++ 2.0 request and return the reply payload.
+        public byte[] Request(byte feat, int fn, byte[] p = null, int timeoutMs = 1000)
+        {
+            var msg = Send(feat, fn, p);
             var sw = Stopwatch.StartNew();
             while (true)
             {
@@ -125,9 +132,7 @@ namespace Lockstep
         {
             byte ch = Feature(Hidpp.F_CHANGE_HOST);
             if (ch == 0) throw new HidppError(Name + " has no Change Host feature");
-            var msg = new byte[20];
-            msg[0] = Hidpp.LONG; msg[1] = Idx; msg[2] = ch; msg[3] = (byte)((1 << 4) | Hidpp.SW_ID); msg[4] = (byte)host0;
-            Node.Write(msg);
+            Send(ch, 1, new[] { (byte)host0 });
         }
 
         /// Index of a feature already looked up, or 0.
@@ -138,12 +143,11 @@ namespace Lockstep
         }
 
         /// Take over button cid (it reports to us instead of acting), or give it
-        /// back. Temporary: the device forgets it when it reconnects.
+        /// back. Temporary. No waiting for the reply: this runs on every Ctrl.
         public void Divert(int cid, bool on)
         {
-            byte rc = Feature(Hidpp.F_REPROG_CONTROLS);
-            if (rc == 0) throw new HidppError(Name + " cannot reprogram buttons");
-            Request(rc, 3, new byte[] { (byte)(cid >> 8), (byte)(cid & 0xFF), (byte)(on ? 0x03 : 0x02), 0, 0 });
+            byte rc = KnownFeature(Hidpp.F_REPROG_CONTROLS);
+            if (rc != 0) Send(rc, 3, new byte[] { (byte)(cid >> 8), (byte)(cid & 0xFF), (byte)(on ? 0x03 : 0x02) });
         }
 
         public override string ToString()

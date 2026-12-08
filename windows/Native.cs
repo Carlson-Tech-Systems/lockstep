@@ -50,6 +50,11 @@ namespace Lockstep
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool WriteFile(SafeFileHandle h, byte[] buf, int len, out int written, IntPtr overlapped);
 
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);
+
+        /// Whether a Ctrl key is down right now. Asks about Ctrl and nothing else.
+        public static bool CtrlDown() { return (GetAsyncKeyState(0x11 /* VK_CONTROL */) & 0x8000) != 0; }
+
         /// Open a HID path. readWrite=false gives a query-only handle that works for any device.
         public static SafeFileHandle Open(string path, bool readWrite)
         {
