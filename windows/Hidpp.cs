@@ -16,6 +16,9 @@ namespace Lockstep
         public const byte BLUETOOTH_INDEX = 0xFF;      // device index for a directly connected device
         public const byte CONNECTION_NOTIFICATION = 0x41, LINK_DOWN = 0x40;
         public const int F_DEVICE_NAME_TYPE = 0x0005, F_CHANGE_HOST = 0x1814;
+        public const int F_REPROG_CONTROLS = 0x1B04;   // lets software take over ("divert") buttons
+        public const int F_WIRELESS_STATUS = 0x1D4B;   // device says it reconnected and lost settings
+        public const int BACK_BUTTON = 0x0053, FORWARD_BUTTON = 0x0056;  // control ids
         public const int KEYBOARD = 0;
         public const int PROBE_TIMEOUT_MS = 1500;      // sleeping devices can take ~1 s to answer
         public static readonly HashSet<ushort> ReceiverPids = new HashSet<ushort> {
@@ -125,6 +128,22 @@ namespace Lockstep
             var msg = new byte[20];
             msg[0] = Hidpp.LONG; msg[1] = Idx; msg[2] = ch; msg[3] = (byte)((1 << 4) | Hidpp.SW_ID); msg[4] = (byte)host0;
             Node.Write(msg);
+        }
+
+        /// Index of a feature already looked up, or 0.
+        public byte KnownFeature(int fid)
+        {
+            byte idx;
+            return features.TryGetValue(fid, out idx) ? idx : (byte)0;
+        }
+
+        /// Take over button cid (it reports to us instead of acting), or give it
+        /// back. Temporary: the device forgets it when it reconnects.
+        public void Divert(int cid, bool on)
+        {
+            byte rc = Feature(Hidpp.F_REPROG_CONTROLS);
+            if (rc == 0) throw new HidppError(Name + " cannot reprogram buttons");
+            Request(rc, 3, new byte[] { (byte)(cid >> 8), (byte)(cid & 0xFF), (byte)(on ? 0x03 : 0x02), 0, 0 });
         }
 
         public override string ToString()

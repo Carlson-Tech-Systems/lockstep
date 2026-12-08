@@ -1,18 +1,22 @@
 // Lockstep for Windows: the mouse follows the keyboard's Easy-Switch channel.
 //
 // When the keyboard leaves this PC (an Easy-Switch key was pressed), send the
-// mouse to the other channel too. Same logic as linux/lockstep.py.
+// mouse to the other channel too. With --side-buttons, double-clicking the
+// mouse's Back or Forward button sends the keyboard and mouse to the previous or
+// next listed channel. Same logic as linux/lockstep.py.
 //
-// Silent by design: no window, no network, no files, and no unhandled
+// Silent by design: no window, no network, no files written, and no unhandled
 // exceptions (those would land in the Windows Event Log). Start it with
 // --debug to write %LOCALAPPDATA%\lockstep.log.
 //
-// Arguments: [--to N] [--dry-run] [--debug]
+// Arguments: [--to N] [--side-buttons [1,2]] [--dry-run] [--debug]
+// They can also be put in Lockstep.ini next to the exe.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 
 namespace Lockstep
@@ -21,10 +25,17 @@ namespace Lockstep
     {
         const int RESCAN_EVERY_MS = 5000;   // look for new receivers / Bluetooth devices
         const int RETRY_EVERY_MS = 30000;   // re-probe while keyboard or mouse is unknown
+        const int DOUBLE_CLICK_MS = 500;        // between the two presses of a side button
+        const int OWN_SWITCH_WINDOW_MS = 3000;  // a keyboard we sent away didn't "leave"
 
         static TextWriter log;
         static int? argTo;
         static bool dryRun;
+        static int[] sideButtons;                              // channels Back/Forward cycle through
+        static HashSet<int> held = new HashSet<int>();         // diverted buttons currently down
+        static Stopwatch sentKeyboard;
+        static int firstCid;                                   // side button awaiting a second press
+        static Stopwatch firstPress;
         static readonly HashSet<string> warned = new HashSet<string>();
 
         static List<Node> nodes = new List<Node>();
@@ -43,8 +54,26 @@ namespace Lockstep
             catch (Exception e) { Log("fatal: " + e); }  // never let it reach the Event Log
         }
 
+        /// Options from the settings file next to the exe: the same words as the
+        /// command line, # starts a comment line. Read at startup, never written.
+        static string[] SettingsArgs(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return new string[0];
+                return File.ReadAllLines(path)
+                    .Select(line => line.Trim())
+                    .Where(line => !line.StartsWith("#"))
+                    .SelectMany(line => line.Split((char[])null, StringSplitOptions.RemoveEmptyEntries))
+                    .ToArray();
+            }
+            catch { return new string[0]; }
+        }
+
         static void Run(string[] args)
         {
+            string settings = Path.ChangeExtension(Assembly.GetExecutingAssembly().Location, ".ini");
+            args = SettingsArgs(settings).Concat(args).ToArray();  // the command line wins
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--debug")
@@ -53,6 +82,11 @@ namespace Lockstep
                     log = new StreamWriter(Path.Combine(dir, "lockstep.log"), true) { AutoFlush = true };
                 }
                 else if (args[i] == "--dry-run") dryRun = true;
+                else if (args[i] == "--side-buttons")
+                {
+                    bool given = i + 1 < args.Length && !args[i + 1].StartsWith("--");
+                    sideButtons = ParseChannels(given ? args[++i] : "1,2");
+                }
                 else if (args[i] == "--to" && i + 1 < args.Length)
                 {
                     int t;
@@ -66,6 +100,19 @@ namespace Lockstep
                 if (!first) { Log("already running"); return; }
                 Follow();
             }
+        }
+
+        /// "1,2" or "1,2,3"; null (feature off) if it isn't two or three of 1-3.
+        static int[] ParseChannels(string text)
+        {
+            var channels = new SortedSet<int>();
+            foreach (var part in text.Split(','))
+            {
+                int c;
+                if (!int.TryParse(part.Trim(), out c) || c < 1 || c > 3) return null;
+                channels.Add(c);
+            }
+            return channels.Count >= 2 ? channels.ToArray() : null;
         }
 
         /// Open HID++ nodes (receivers, Bluetooth devices) not already open.
@@ -149,7 +196,7 @@ namespace Lockstep
         static void Adopt(Device d, bool replace)
         {
             if (d.Kind == Hidpp.KEYBOARD && (replace || kbd == null)) { kbd = d; Log("keyboard here: " + d); }
-            else if (Hidpp.IsPointer(d.Kind) && (replace || mouse == null)) { mouse = d; Log("mouse here:    " + d); }
+            else if (Hidpp.IsPointer(d.Kind) && (replace || mouse == null)) { mouse = d; Log("mouse here:    " + d); DivertSideButtons(); }
         }
 
         static void AddNodes(List<Node> fresh)
@@ -167,8 +214,89 @@ namespace Lockstep
             return here == 1 ? 2 : 1;
         }
 
+        /// Take over Back and Forward on the mouse.
+        static void DivertSideButtons()
+        {
+            held.Clear();
+            firstCid = 0;
+            if (sideButtons == null || mouse == null) return;
+            try
+            {
+                mouse.Feature(Hidpp.F_WIRELESS_STATUS);  // remember its index
+                mouse.Divert(Hidpp.BACK_BUTTON, true);
+                mouse.Divert(Hidpp.FORWARD_BUTTON, true);
+            }
+            catch (Exception e) { Log("side buttons not set up: " + e.Message); }
+        }
+
+        /// A list of the diverted buttons now held down; notice new presses.
+        static void OnButtons(byte[] r)
+        {
+            var now = new HashSet<int>();
+            for (int i = 4; i < 12; i += 2)
+            {
+                int cid = r[i] << 8 | r[i + 1];
+                if (cid != 0) now.Add(cid);
+            }
+            var before = held;
+            held = now;
+            if (now.Contains(Hidpp.BACK_BUTTON) && !before.Contains(Hidpp.BACK_BUTTON)) OnPress(Hidpp.BACK_BUTTON, "back", -1);
+            else if (now.Contains(Hidpp.FORWARD_BUTTON) && !before.Contains(Hidpp.FORWARD_BUTTON)) OnPress(Hidpp.FORWARD_BUTTON, "forward", 1);
+        }
+
+        /// Two presses of the same side button in quick succession switch; one
+        /// alone never does.
+        static void OnPress(int cid, string button, int step)
+        {
+            if (firstCid == cid && firstPress.ElapsedMilliseconds <= DOUBLE_CLICK_MS)
+            {
+                firstCid = 0;
+                Cycle(button, step);
+            }
+            else
+            {
+                firstCid = cid;
+                firstPress = Stopwatch.StartNew();
+            }
+        }
+
+        /// The channel after (step 1) or before (step -1) here, wrapping around;
+        /// 0 if there is nowhere else to go.
+        static int CycleChannel(int here, int step, int[] channels)
+        {
+            var others = channels.Where(c => c != here).OrderBy(c => c * step).ToList();
+            if (others.Count == 0) return 0;
+            var ahead = others.Where(c => (c - here) * step > 0).ToList();
+            return ahead.Count > 0 ? ahead[0] : others[0];
+        }
+
+        /// A side button: send the keyboard and the mouse to another channel.
+        static void Cycle(string button, int step)
+        {
+            if (mouse.Host < 0) return;
+            int target = CycleChannel(mouse.Host + 1, step, sideButtons);
+            if (target == 0) return;
+            if (dryRun) { Log(button + " double-click; dry run, would switch to channel " + target); return; }
+            Log(button + " double-click; switching to channel " + target);
+            if (kbd != null)  // keyboard first: if it is elsewhere, the mouse still goes
+            {
+                try
+                {
+                    kbd.Ping();
+                    kbd.SetHost(target - 1);
+                    sentKeyboard = Stopwatch.StartNew();
+                }
+                catch (Exception e) { Log("keyboard not switched: " + e.Message); }
+            }
+            try { mouse.SetHost(target - 1); }
+            catch (Exception e) { Log("switch failed: " + e.Message); }
+        }
+
         static void KeyboardLeft(string why)
         {
+            var sent = sentKeyboard;
+            sentKeyboard = null;
+            if (sent != null && sent.ElapsedMilliseconds < OWN_SWITCH_WINDOW_MS) return;  // a side button sent it
             if (mouse == null) { Log("keyboard left (" + why + "); mouse is not here, nothing to do"); return; }
             int target = TargetChannel();
             if (dryRun) { Log("keyboard left (" + why + "); dry run, would send mouse to channel " + target); return; }
@@ -206,9 +334,16 @@ namespace Lockstep
             if (kbd != null && kbd.Node == node) { kbd = null; KeyboardLeft("bluetooth device gone"); }
         }
 
-        /// Act on one incoming report: the receiver's connection notifications.
+        /// Act on one incoming report: a side button, or the receiver's
+        /// connection notifications.
         static void Handle(Node node, byte[] r)
         {
+            if (sideButtons != null && mouse != null && mouse.Node == node && r.Length >= 12 &&
+                r[0] == Hidpp.LONG && r[1] == mouse.Idx && r[3] == 0)  // an event from the mouse
+            {
+                if (r[2] != 0 && r[2] == mouse.KnownFeature(Hidpp.F_REPROG_CONTROLS)) { OnButtons(r); return; }
+                if (r[2] != 0 && r[2] == mouse.KnownFeature(Hidpp.F_WIRELESS_STATUS)) { DivertSideButtons(); return; }
+            }
             if (!node.Receiver || r.Length < 5 || r[0] != Hidpp.SHORT || r[2] != Hidpp.CONNECTION_NOTIFICATION) return;
             byte idx = r[1];
             bool online = (r[4] & Hidpp.LINK_DOWN) == 0;

@@ -6,6 +6,9 @@ Press an Easy-Switch key on the keyboard, and the mouse switches to the same
 computer a moment later. Lockstep runs quietly on each computer: a small
 Python script on Linux and a small `.exe` on Windows.
 
+**New: [switch from the mouse](#switching-with-the-mouses-side-buttons).**
+Double-click a side button, and the keyboard and mouse move together.
+
 Lockstep is not affiliated with, endorsed by, or supported by Logitech.
 "Logitech", "Logi Bolt", "Unifying" and "Easy-Switch" are Logitech's
 trademarks, used here only to describe compatible hardware.
@@ -30,10 +33,33 @@ Every Logitech device with Easy-Switch remembers up to three computers
 3. Lockstep then tells the mouse, which is still connected there, to switch
    to the other channel.
 
-Each copy only ever sends the mouse *away* from its own computer. It cannot
-pull the mouse in, because a computer can't reach a mouse that is connected
+Each copy only ever sends devices *away* from its own computer. It cannot
+pull them in, because a computer can't reach a device that is connected
 somewhere else. So install Lockstep on every computer that shares the
 keyboard and mouse.
+
+## Switching with the mouse's side buttons
+
+The mouse's own channel button is on its underside. Start Lockstep with
+`--side-buttons` and **double-clicking** the **Back** or **Forward** button on
+the side switches instead, taking the keyboard and the mouse together. You
+don't need to touch the keyboard.
+
+Turn it on for each computer: on [Linux](#linux) add the option to the
+service, and on [Windows](#windows) put it in `Lockstep.ini`.
+
+- A single click does nothing, so a stray thumb press can't switch.
+- Back goes to the previous channel and Forward to the next, wrapping around.
+- The default is channels 1 and 2, so with two computers either button flips
+  between them. For three computers use `--side-buttons 1,2,3`.
+- Only list channels whose computer runs Lockstep. Anywhere else the side
+  buttons can't bring you back.
+- The two buttons **stop working as Back and Forward** while this is on. It is
+  off unless you ask for it.
+
+With three computers, note that the keyboard's Easy-Switch keys still send the
+mouse to "the other one of channels 1 and 2" (or to `--to N`). Use the side
+buttons to switch both devices reliably.
 
 ## Tested setup
 
@@ -98,6 +124,10 @@ a keyboard left idle for over 10 minutes caused no false switch.
    Its log: `journalctl --user -u lockstep -f`.
    To remove it: `systemctl --user disable --now lockstep`.
 
+   To use the side buttons, add `--side-buttons` to the `ExecStart` line in
+   `~/.config/systemd/user/lockstep.service`, then run
+   `systemctl --user daemon-reload` and `systemctl --user restart lockstep`.
+
 ### Commands
 
 | Command | What it does |
@@ -106,17 +136,18 @@ a keyboard left idle for over 10 minutes caused no false switch.
 | `lockstep run` | Follow mode (the default) |
 | `lockstep run --dry-run -v` | Log what would happen without moving the mouse |
 | `lockstep run --to 3` | Always send the mouse to channel 3 |
+| `lockstep run --side-buttons` | Double-click Back/Forward to switch both devices between channels 1 and 2 |
 | `lockstep run --keyboard "MX Keys" --mouse "MX Master"` | Pick devices by name when several are paired |
 | `lockstep switch-mouse 1` | Send the mouse to channel 1 right now, for testing |
 
 ## Windows
 
-Lockstep for Windows is `Lockstep.exe`. It's under 25 KB, has nothing to
+Lockstep for Windows is `Lockstep.exe`. It's under 30 KB, has nothing to
 install, and is fully silent:
 
 - no window or tray icon
 - no network access
-- no files, and no Windows Event Log entries
+- writes no files and no Windows Event Log entries
 - only one copy runs at a time
 
 ### Build
@@ -141,12 +172,23 @@ This gives `windows/bin/Lockstep.exe`. You only need that file. The
    there.
 3. Double-click the shortcut once to start it now.
 
+To use the side buttons, put a text file named `Lockstep.ini` next to
+`Lockstep.exe` with this line in it, then restart Lockstep:
+
+```
+--side-buttons 1,2
+```
+
 ### Options
+
+Give these on the command line, or in `Lockstep.ini` next to the `.exe` (lines
+starting with `#` are comments). The command line wins over the file.
 
 | Option | What it does |
 |---|---|
 | `--to N` | Always send the mouse to channel N |
-| `--dry-run` | Never move the mouse (use with `--debug`) |
+| `--side-buttons [1,2]` | Double-click Back/Forward to switch both devices through these channels |
+| `--dry-run` | Never switch a device (use with `--debug`) |
 | `--debug` | Write a log to `%LOCALAPPDATA%\lockstep.log` |
 
 To troubleshoot, end `Lockstep.exe` in Task Manager (Details tab), then run
@@ -154,6 +196,11 @@ To troubleshoot, end `Lockstep.exe` in Task Manager (Details tab), then run
 
 ## Troubleshooting
 
+- **Back/Forward do nothing after Lockstep was ended**: on Windows, ending the
+  process can't hand the buttons back. Switch the mouse off and on.
+- **Side buttons still act as Back/Forward**: check that Lockstep was started
+  with `--side-buttons`, and leave those two buttons at their default in Logi
+  Options+ if it is installed.
 - **`no permission for /dev/hidrawN`**: the udev rule isn't installed, or
   you need to unplug and replug the receiver (or log out and back in).
 - **Devices "not here yet"**: they are connected to another computer or
@@ -173,7 +220,8 @@ python3 -m unittest discover tests
 ```
 
 HID++ details used here: feature `0x0005` (device name and type), feature
-`0x1814` (Change Host), and the receiver's `0x41` connection notification.
+`0x1814` (Change Host), `0x1B04` (taking over the side buttons), `0x1D4B`
+(the device reconnected), and the receiver's `0x41` connection notification.
 The [Solaar](https://github.com/pwr-Solaar/Solaar) project's documentation of
 HID++ was a valuable reference.
 

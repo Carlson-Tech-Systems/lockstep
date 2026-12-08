@@ -12,6 +12,8 @@ import lockstep  # noqa: E402
 
 SHORT, LONG = lockstep.SHORT, lockstep.LONG
 NAME_FEATURE, HOST_FEATURE = 1, 2  # feature indexes our fake devices use
+REPROG_FEATURE, STATUS_FEATURE = 3, 4
+BACK, FORWARD = 0x53, 0x56
 
 
 class FakeDevice:
@@ -20,12 +22,20 @@ class FakeDevice:
         self.channel, self.channels = channel, channels  # channel is 1-based
         self.online = True
         self.switched_to = []  # 0-based hosts sent via setCurrentHost
+        self.diverted = set()  # control ids taken over via setCidReporting
 
     def reply(self, feat, fn, params):
         if feat == 0 and fn == 0:  # root: getFeature
             fid = params[0] << 8 | params[1]
             return [{lockstep.F_DEVICE_NAME_TYPE: NAME_FEATURE,
-                     lockstep.F_CHANGE_HOST: HOST_FEATURE}.get(fid, 0)]
+                     lockstep.F_CHANGE_HOST: HOST_FEATURE,
+                     lockstep.F_REPROG_CONTROLS: REPROG_FEATURE,
+                     lockstep.F_WIRELESS_STATUS: STATUS_FEATURE}.get(fid, 0)]
+        if feat == REPROG_FEATURE and fn == 3:  # setCidReporting
+            cid = params[0] << 8 | params[1]
+            assert params[2] & 0x02, "divert bit not marked valid"
+            (self.diverted.add if params[2] & 0x01 else self.diverted.discard)(cid)
+            return list(params[:5])
         if feat == 0 and fn == 1:  # root: ping, protocol 4.5
             return [4, 5, params[2]]
         if feat == NAME_FEATURE:
@@ -74,6 +84,11 @@ class FakeReceiver:
 
     def close(self):
         pass
+
+    def press(self, idx, *cids):
+        """Queue the event listing the diverted buttons held down (none: released)."""
+        held = b"".join(c.to_bytes(2, "big") for c in cids)
+        self.inbox.append((bytes([LONG, idx, REPROG_FEATURE, 0x00]) + held).ljust(20, b"\0"))
 
     def notify(self, idx, online):
         """Queue the receiver's connection notification for slot idx."""
@@ -172,6 +187,120 @@ class LockstepTest(unittest.TestCase):
 
     def test_offline_slot_fails_fast(self):
         self.assertFalse(lockstep.Device(self.node, 5).probe())
+
+    def click(self, f, cid):
+        self.node.press(4, cid)
+        self.node.press(4)
+        self.drain(f)
+
+    def double_click(self, f, cid):
+        self.click(f, cid)
+        self.click(f, cid)
+
+    def test_single_click_does_nothing(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.click(f, BACK)
+        self.assertEqual((self.kbd.switched_to, self.mouse.switched_to), ([], []))
+
+    def test_slow_clicks_do_nothing(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.click(f, BACK)
+        cid, when = f.first_press
+        f.first_press = (cid, when - lockstep.DOUBLE_CLICK - 0.1)
+        self.click(f, BACK)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_back_then_forward_is_not_a_double_click(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.click(f, BACK)
+        self.click(f, FORWARD)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_side_buttons_left_alone_by_default(self):
+        self.follower()
+        self.assertEqual(self.mouse.diverted, set())
+
+    def test_side_button_switches_keyboard_and_mouse(self):
+        for button in (BACK, FORWARD):  # two PCs: both go to the other one
+            self.setUp()
+            f = self.follower(side_buttons=[1, 2])
+            self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+            self.double_click(f, button)
+            self.assertEqual(self.kbd.switched_to, [0])
+            self.assertEqual(self.mouse.switched_to, [0])
+
+    def test_back_and_forward_cycle_three_channels(self):
+        for here, button, target in [(2, BACK, 1), (2, FORWARD, 3),
+                                     (1, BACK, 3), (3, FORWARD, 1)]:
+            self.setUp()
+            self.kbd.channel = self.mouse.channel = here
+            self.double_click(self.follower(side_buttons=[1, 2, 3]), button)
+            self.assertEqual(self.mouse.switched_to, [target - 1], (here, button))
+
+    def test_own_switch_does_not_trigger_follow(self):
+        f = self.follower(side_buttons=[1, 2, 3])
+        self.double_click(f, FORWARD)
+        self.node.notify(3, online=False)  # the keyboard we just sent away
+        self.drain(f)
+        self.assertEqual(self.mouse.switched_to, [2])  # not also to channel 1
+
+    def test_follow_still_works_after_returning(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.double_click(f, BACK)
+        self.node.notify(3, online=False)
+        self.drain(f)
+        self.mouse.diverted.clear()  # the device forgets when it reconnects
+        self.node.notify(3, online=True)
+        self.node.notify(4, online=True)
+        self.drain(f)
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+        self.node.notify(3, online=False)
+        self.drain(f)
+        self.assertEqual(self.mouse.switched_to, [0, 0])
+
+    def test_mouse_left_behind_can_still_be_sent_over(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.kbd.online = False  # keyboard is already on the other computer
+        self.double_click(f, BACK)
+        self.assertEqual(self.kbd.switched_to, [])
+        self.assertEqual(self.mouse.switched_to, [0])
+
+    def test_holding_a_button_is_one_press(self):
+        f = self.follower(side_buttons=[1, 2])
+        for _ in range(3):  # repeated reports while it stays down
+            self.node.press(4, BACK)
+        self.drain(f)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_dry_run_double_click_never_switches(self):
+        f = self.follower(side_buttons=[1, 2], dry_run=True)
+        self.double_click(f, BACK)
+        self.assertEqual(sum("would switch" in m for m in self.logged), 1)
+        self.assertEqual(self.mouse.switched_to, [])
+
+    def test_status_event_takes_buttons_over_again(self):
+        f = self.follower(side_buttons=[1, 2])
+        self.mouse.diverted.clear()
+        self.node.inbox.append(bytes([LONG, 4, STATUS_FEATURE, 0, 1, 1]).ljust(20, b"\0"))
+        self.drain(f)
+        self.assertEqual(self.mouse.diverted, {BACK, FORWARD})
+
+    def test_stopping_gives_the_buttons_back(self):
+        f = self.follower(side_buttons=[1, 2])
+        f.divert_side_buttons(False)
+        self.assertEqual(self.mouse.diverted, set())
+
+    def test_side_buttons_option(self):
+        seen = []
+        orig = lockstep.cmd_run
+        lockstep.cmd_run = seen.append
+        try:
+            lockstep.main(["--side-buttons"])
+            lockstep.main(["run", "--side-buttons", "3,1,2"])
+            lockstep.main([])
+        finally:
+            lockstep.cmd_run = orig
+        self.assertEqual([a.side_buttons for a in seen], [[1, 2], [1, 2, 3], None])
 
     def test_default_command_is_run(self):
         seen = []

@@ -6,6 +6,10 @@ When the keyboard leaves this computer (an Easy-Switch key was pressed), this
 copy tells the mouse to switch to the other channel too. There is no network:
 each computer only ever pushes the mouse away from itself.
 
+With --side-buttons, double-clicking the mouse's Back or Forward button
+switches too: it sends the keyboard and the mouse to the previous or next
+listed channel. A single click does nothing.
+
 Linux version: talks HID++ to /dev/hidraw* directly (Python standard library
 only) and needs the udev rule from this folder for access. The Windows
 version lives in ../windows.
@@ -21,6 +25,7 @@ import glob
 import os
 import re
 import select
+import signal
 import sys
 import time
 
@@ -36,8 +41,13 @@ KINDS = {0: "keyboard", 1: "remote", 2: "numpad", 3: "mouse", 4: "trackpad",
          5: "trackball", 6: "presenter", 7: "receiver"}
 F_DEVICE_NAME_TYPE = 0x0005       # HID++ 2.0 feature ids
 F_CHANGE_HOST = 0x1814
+F_REPROG_CONTROLS = 0x1B04        # lets software take over ("divert") buttons
+F_WIRELESS_STATUS = 0x1D4B        # device says it reconnected and lost settings
+SIDE_BUTTONS = {0x0053: ("back", -1), 0x0056: ("forward", 1)}  # control id
 CONNECTION_NOTIFICATION = 0x41    # receiver: device link up/down
 LINK_DOWN = 0x40
+OWN_SWITCH_WINDOW = 3.0           # seconds: a keyboard we sent away didn't "leave"
+DOUBLE_CLICK = 0.5                # seconds between the two presses of a side button
 PROBE_TIMEOUT = 1.5               # sleeping devices can take ~1 s to answer
 
 
@@ -207,6 +217,14 @@ class Device:
             raise HidppError(f"{self.name} has no Change Host feature")
         self.node.write(bytes([LONG, self.idx, ch, (1 << 4) | SW_ID, host0]).ljust(20, b"\0"))
 
+    def divert(self, cid, on):
+        """Take over button `cid` (it reports to us instead of acting), or give
+        it back. Temporary: the device forgets it when it reconnects."""
+        rc = self.feature(F_REPROG_CONTROLS)
+        if not rc:
+            raise HidppError(f"{self.name} cannot reprogram buttons")
+        self.request(rc, 3, [cid >> 8, cid & 0xFF, 0x03 if on else 0x02, 0, 0])
+
     def __str__(self):
         kind = KINDS.get(self.kind, f"type{self.kind}")
         chan = f"channel {self.host + 1}/{self.hosts}" if self.hosts else "no Easy-Switch"
@@ -245,6 +263,14 @@ def scan(nodes):
     return devices
 
 
+def cycle_channel(here, step, channels):
+    """The channel after (step 1) or before (step -1) `here` in `channels`,
+    wrapping around. None if there is nowhere else to go."""
+    others = sorted(set(channels) - {here}, reverse=step < 0)
+    ahead = [c for c in others if (c - here) * step > 0]
+    return (ahead or others or [None])[0]
+
+
 class Follower:
     """Tracks this computer's keyboard and mouse; moves the mouse away when the
     keyboard leaves."""
@@ -252,8 +278,13 @@ class Follower:
     RESCAN_EVERY = 5    # seconds: look for new receivers / Bluetooth devices
     RETRY_EVERY = 30    # seconds: re-probe while keyboard or mouse is unknown
 
-    def __init__(self, to=None, keyboard=None, mouse=None, dry_run=False, verbose=0):
+    def __init__(self, to=None, keyboard=None, mouse=None, dry_run=False, verbose=0,
+                 side_buttons=None):
         self.to, self.dry_run, self.verbose = to, dry_run, verbose
+        self.side_buttons = side_buttons  # channels Back/Forward cycle through
+        self.held = set()                 # diverted buttons currently down
+        self.first_press = None           # (button, time) awaiting a second press
+        self.sent_keyboard_at = None
         self.keyboard_filter, self.mouse_filter = keyboard, mouse
         self.nodes, self.kbd, self.mouse = [], None, None
         self.last_rescan = self.last_retry = time.monotonic()
@@ -269,6 +300,7 @@ class Follower:
         elif d.kind in POINTER_KINDS and wanted(self.mouse_filter) and (replace or not self.mouse):
             self.mouse = d
             log("mouse here:   ", d)
+            self.divert_side_buttons(True)
 
     def add_nodes(self, nodes):
         for n in nodes:
@@ -285,7 +317,60 @@ class Follower:
         here = self.mouse.host + 1 if self.mouse and self.mouse.host is not None else 1
         return 2 if here == 1 else 1
 
+    def divert_side_buttons(self, on):
+        """Take over Back and Forward on the mouse, or give them back."""
+        self.held, self.first_press = set(), None
+        if not (self.side_buttons and self.mouse):
+            return
+        try:
+            if on:
+                self.mouse.feature(F_WIRELESS_STATUS)  # remember its index
+            for cid in SIDE_BUTTONS:
+                self.mouse.divert(cid, on)
+        except (NodeGone, HidppError, TimeoutError) as e:
+            log(f"side buttons {'not set up' if on else 'not released'}:", e)
+
+    def button_event(self, r):
+        """A list of the diverted buttons now held down. Two presses of the same
+        side button in quick succession switch; one alone never does."""
+        held = {r[i] << 8 | r[i + 1] for i in range(4, 12, 2)} - {0}
+        pressed, self.held = held - self.held, held
+        for cid in pressed & set(SIDE_BUTTONS):
+            now, first = time.monotonic(), self.first_press
+            if first and first[0] == cid and now - first[1] <= DOUBLE_CLICK:
+                self.first_press = None
+                self.cycle(*SIDE_BUTTONS[cid])
+            else:
+                self.first_press = (cid, now)
+            return
+
+    def cycle(self, button, step):
+        """A side button: send the keyboard and the mouse to another channel."""
+        if self.mouse.host is None:
+            return
+        target = cycle_channel(self.mouse.host + 1, step, self.side_buttons)
+        if target is None:
+            return
+        if self.dry_run:
+            log(f"{button} double-click; dry run, would switch to channel {target}")
+            return
+        log(f"{button} double-click; switching to channel {target}")
+        if self.kbd:  # keyboard first: if it is elsewhere, the mouse still goes
+            try:
+                self.kbd.ping()
+                self.kbd.set_host(target - 1)
+                self.sent_keyboard_at = time.monotonic()
+            except (NodeGone, HidppError, TimeoutError) as e:
+                log("keyboard not switched:", e)
+        try:
+            self.mouse.set_host(target - 1)
+        except (NodeGone, HidppError, TimeoutError) as e:
+            log("switch failed:", e)
+
     def keyboard_left(self, why):
+        sent, self.sent_keyboard_at = self.sent_keyboard_at, None
+        if sent is not None and time.monotonic() - sent < OWN_SWITCH_WINDOW:
+            return  # a side button sent it; the mouse already has its orders
         if not self.mouse:
             log(f"keyboard left ({why}); mouse is not here, nothing to do")
             return
@@ -315,6 +400,15 @@ class Follower:
 
     def handle(self, node, r):
         """Act on one incoming report."""
+        m = self.mouse
+        if (self.side_buttons and m and m.node is node and len(r) >= 12
+                and r[0] == LONG and r[1] == m.idx and r[3] == 0):  # an event
+            if r[2] == m.features.get(F_REPROG_CONTROLS):
+                self.button_event(r)
+                return
+            if r[2] == m.features.get(F_WIRELESS_STATUS):
+                self.divert_side_buttons(True)
+                return
         if not (node.receiver and len(r) >= 5 and r[0] == SHORT
                 and r[2] == CONNECTION_NOTIFICATION):
             if self.verbose > 1:
@@ -361,10 +455,13 @@ class Follower:
         self.add_nodes(open_nodes())
         log("keyboard:", self.kbd or "not here yet")
         log("mouse:   ", self.mouse or "not here yet")
-        while True:
-            if not self.poll():
-                time.sleep(0.02)
-            self.housekeeping()
+        try:
+            while True:
+                if not self.poll():
+                    time.sleep(0.02)
+                self.housekeeping()
+        finally:
+            self.divert_side_buttons(False)  # Back/Forward work normally again
 
 
 def first(devices, kinds, name_filter=None):
@@ -399,9 +496,18 @@ def cmd_switch_mouse(args):
     return 0
 
 
+def channel_list(text):
+    channels = sorted({int(c) for c in text.split(",")})
+    if len(channels) < 2 or channels[0] < 1 or channels[-1] > 3:
+        raise argparse.ArgumentTypeError("list two or three of the channels 1-3, like 1,2")
+    return channels
+
+
 def cmd_run(args):
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # let run() clean up
     Follower(to=args.to, keyboard=args.keyboard, mouse=args.mouse,
-             dry_run=args.dry_run, verbose=args.verbose).run()
+             dry_run=args.dry_run, verbose=args.verbose,
+             side_buttons=args.side_buttons).run()
 
 
 def main(argv=None):
@@ -416,7 +522,11 @@ def main(argv=None):
                    help="channel to send the mouse to (default: the other of 1 and 2)")
     r.add_argument("--keyboard", help="only a keyboard whose name contains this")
     r.add_argument("--mouse", help="only a mouse whose name contains this")
-    r.add_argument("--dry-run", action="store_true", help="log, but never move the mouse")
+    r.add_argument("--dry-run", action="store_true", help="log, but never switch a device")
+    r.add_argument("--side-buttons", nargs="?", const="1,2", type=channel_list,
+                   metavar="CHANNELS",
+                   help="double-click the mouse's Back/Forward button to switch keyboard "
+                        "and mouse through these channels (default 1,2)")
     r.add_argument("-v", "--verbose", action="count", default=0,
                    help="log connect/disconnect events (-vv: every report)")
     argv = list(sys.argv[1:] if argv is None else argv)
